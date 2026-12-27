@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>三炮打兵</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; gap:24px;
+    background:#2b2b2b; font-family:"Segoe UI","Microsoft YaHei",sans-serif; color:#eee; }
+  svg { background:#d9b380; border-radius:8px; touch-action:manipulation; }
+  .line { stroke:#3a2a18; stroke-width:2; }
+  .label { fill:#3a2a18; font-size:18px; font-weight:600; }
+  .piece { fill:#f3e2b8; stroke:#7a4a1a; stroke-width:2; cursor:pointer; }
+  .piece.sel { stroke:#ffd24a; stroke-width:3.5; }
+  .piece-text { fill:#b02020; font-size:22px; font-weight:700; pointer-events:none; }
+  .piece-text.hei { fill:#1a1a1a; }
+  .hint { fill:#2e7d32; fill-opacity:0.55; }
+  /* 落子动画 */
+  .piece-appear{ animation: pieceAppear .6s ease-out; transform-box: fill-box; transform-origin: center; }
+  @keyframes pieceAppear{ 0%{ transform: scale(.3); opacity:0; } 50%{ transform: scale(1.15); opacity:1; } 100%{ transform: scale(1); opacity:1; } }
+  .piece-gone{ animation: pieceGone .35s ease-in forwards; transform-box: fill-box; transform-origin: center; }
+  @keyframes pieceGone{ 0%{ transform: scale(1); opacity:1; } 100%{ transform: scale(0); opacity:0; } }
+  .panel { display:flex; flex-direction:column; gap:12px; min-width:240px; }
+  .status { background:#3a3a3a; padding:12px 14px; border-radius:8px; line-height:1.7; font-size:14px; }
+  .btn { background:#555; color:#fff; border:none; padding:9px 12px; border-radius:6px; cursor:pointer; font-size:14px; }
+  .btn:hover { background:#6a6a6a; }
+  .btn:disabled { opacity:0.4; cursor:not-allowed; }
+  select { background:#444; color:#fff; border:none; padding:8px; border-radius:6px; font-size:14px; }
+  label { font-size:13px; color:#ccc; }
+</style>
+</head>
+<body>
+<svg id="board" width="420" height="420" viewBox="0 0 420 420">
+  <g id="grid">
+    <line class="line" x1="60"  y1="60" x2="60"  y2="360"/>
+    <line class="line" x1="135" y1="60" x2="135" y2="360"/>
+    <line class="line" x1="210" y1="60" x2="210" y2="360"/>
+    <line class="line" x1="285" y1="60" x2="285" y2="360"/>
+    <line class="line" x1="360" y1="60" x2="360" y2="360"/>
+    <line class="line" x1="60" y1="60"  x2="360" y2="60"/>
+    <line class="line" x1="60" y1="135" x2="360" y2="135"/>
+    <line class="line" x1="60" y1="210" x2="360" y2="210"/>
+    <line class="line" x1="60" y1="285" x2="360" y2="285"/>
+    <line class="line" x1="60" y1="360" x2="360" y2="360"/>
+  </g>
+  <text class="label" x="60"  y="398" text-anchor="middle">1</text>
+  <text class="label" x="135" y="398" text-anchor="middle">2</text>
+  <text class="label" x="210" y="398" text-anchor="middle">3</text>
+  <text class="label" x="285" y="398" text-anchor="middle">4</text>
+  <text class="label" x="360" y="398" text-anchor="middle">5</text>
+  <g id="rowLabels"></g>
+  <g id="hints"></g>
+  <g id="pieces"></g>
+</svg>
+
+<div class="panel">
+  <div class="status" id="status">加载中…</div>
+  <label>模式：
+    <select id="mode">
+      <option value="ai">人机对战</option>
+      <option value="pvp">人人对战</option>
+    </select>
+  </label>
+  <label>你执（人机时）：
+    <select id="side">
+      <option value="cannon">炮（进攻）</option>
+      <option value="soldier">兵（围堵）</option>
+    </select>
+  </label>
+  <button class="btn" id="undo">悔棋</button>
+  <button class="btn" id="restart">重新开始</button>
+</div>
+
+<script>
+/* ============ 纯函数游戏核心（与 Python engine.py 规则一致） ============ */
+const Game = (() => {
+  const N = 5, DIRS = [[1,0],[-1,0],[0,1],[0,-1]];
+  const CANNON_WIN_BELOW = 4;
+  const REPETITION_LIMIT = 4;   // 同一局面重复4次 → 判兵胜（故意拖延）
+
+  function boardKey(s) {
+    return s.board.map(r => r.join('')).join('|') + '|' + s.turn;
+  }
+
+  function initial() {
+    const board = Array.from({length: N}, () => Array(N).fill(0));
+    board[0][1] = 1; board[0][2] = 1; board[0][3] = 1;
+    for (let r = 2; r <= 4; r++) for (let c = 0; c < 5; c++) board[r][c] = 2;
+    const s = { board, turn: 'cannon', winner: null, history: {} };
+    s.history[boardKey(s)] = 1;
+    return s;
+  }
+  function clone(s) {
+    return {
+      board: s.board.map(r=>r.slice()),
+      turn: s.turn,
+      winner: s.winner,
+      history: Object.assign({}, s.history)
+    };
+  }
+  function countSoldiers(b){ let n=0; for(let r=0;r<5;r++)for(let c=0;c<5;c++) if(b[r][c]===2) n++; return n; }
+  function legalMoves(s) {
+    if (s.winner) return [];
+    const m = [];
+    for (let r=0;r<5;r++) for (let c=0;c<5;c++) {
+      const v = s.board[r][c];
+      if (s.turn==='cannon' && v===1) {
+        for (const [dr,dc] of DIRS) {
+          const nr=r+dr, nc=c+dc;
+          if (nr>=0&&nr<5&&nc>=0&&nc<5&&s.board[nr][nc]===0) m.push([r,c,nr,nc]);
+          const mr=r+2*dr, mc=c+2*dc;
+          if (mr>=0&&mr<5&&mc>=0&&mc<5&&s.board[nr][nc]===0&&s.board[mr][mc]===2) m.push([r,c,mr,mc]);
+        }
+      } else if (s.turn==='soldier' && v===2) {
+        for (const [dr,dc] of DIRS) {
+          const nr=r+dr, nc=c+dc;
+          if (nr>=0&&nr<5&&nc>=0&&nc<5&&s.board[nr][nc]===0) m.push([r,c,nr,nc]);
+        }
+      }
+    }
+    return m;
+  }
+  function apply(s, mv) {
+    const ns = clone(s); const [fr,fc,tr,tc] = mv;
+    ns.board[tr][tc] = ns.board[fr][fc]; ns.board[fr][fc] = 0;
+    ns.turn = s.turn==='cannon' ? 'soldier' : 'cannon';
+    const key = boardKey(ns);
+    ns.history[key] = (ns.history[key] || 0) + 1;
+    ns.winner = judge(ns);
+    return ns;
+  }
+  function judge(s) {
+    if (countSoldiers(s.board) < CANNON_WIN_BELOW) return 'cannon';
+    // 炮被堵死 → 兵胜
+    if (s.turn==='cannon' && legalMoves(s).length===0) return 'soldier';
+    // 僵局：同一局面重复4次 → 判兵胜（故意拖延）
+    const key = boardKey(s);
+    if ((s.history[key] || 0) >= REPETITION_LIMIT) return 'soldier';
+    return null;
+  }
+  return { initial, legalMoves, apply, countSoldiers };
+})();
+
+/* ============ 错题本：localStorage 存储（每玩家独立） ============ */
+const Book = (() => {
+  const KEY = 'cannon_error_book_v2';
+  let map = {};
+  function load() {
+    try { map = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch(e) { map = {}; }
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(map)); } catch(e) {}
+  }
+  function keyOf(s) {
+    return s.board.map(r=>r.join('')).join('|') + '|' + s.turn;
+  }
+  function record(losingSide, hist) {
+    for (const h of hist) {
+      if (h.turn !== losingSide) continue;
+      const k = keyOf(h);
+      map[k] = losingSide === 'cannon' ? -80000 : 80000;
+    }
+    save();
+  }
+  function penalty(s) { return map[keyOf(s)] || 0; }
+  function size() { return Object.keys(map).length; }
+  load();
+  return { record, penalty, size };
+})();
+
+/* ============ Minimax AI（Alpha-Beta 剪枝 + 局面评估） ============ */
+const NN = (() => {
+  const INF = 1e9;
+
+  // 评估：从炮方视角，正分=炮优
+  function evaluate(s) {
+    if (s.winner === 'cannon') return 100000;
+    if (s.winner === 'soldier') return -100000;
+    const soldiers = Game.countSoldiers(s.board);
+    let score = (15 - soldiers) * 1000;
+    // 炮机动性：直接线性大权重，炮着法越少分越低
+    const fakeC = { board: s.board, turn: 'cannon', winner: null, history: {} };
+    const cannonMob = Game.legalMoves(fakeC).length;
+    score -= cannonMob * 200;   // 每个着法 -200，逼炮着法归零
+    // 兵机动性
+    const fakeS = { board: s.board, turn: 'soldier', winner: null, history: {} };
+    const soldierMob = Game.legalMoves(fakeS).length;
+    score -= soldierMob * 1;
+    // 错题本惩罚：遇到输过的局面直接给极端值
+    score += Book.penalty(s);
+    return score;
+  }
+
+  // 着法排序：提高 Alpha-Beta 剪枝效率
+  function orderMoves(s, moves) {
+    const side = s.turn;
+    return moves.map(mv => {
+      const [fr, fc, tr, tc] = mv;
+      let priority = 1;
+      if (side === 'cannon') {
+        // 炮方：跳吃优先
+        if (Math.abs(tr - fr) === 2 || Math.abs(tc - fc) === 2) priority = 3;
+      } else {
+        // 兵方：能让炮着法变少的着法优先（堵炮意图）
+        const ns = Game.apply(s, mv);
+        const fakeC = { board: ns.board, turn: 'cannon', winner: null, history: {} };
+        const newMob = Game.legalMoves(fakeC).length;
+        priority = 10 - newMob;  // 炮着法越少，优先级越高
+      }
+      return { mv, priority };
+    }).sort((a, b) => b.priority - a.priority).map(x => x.mv);
+  }
+
+  // Minimax：depth 层，炮方=max，兵方=min
+  // 轻量 apply：只拷棋盘，不拷 history（搜索时不需要重复检测）
+  function lightApply(s, mv) {
+    const [fr,fc,tr,tc] = mv;
+    const nb = s.board.map(r=>r.slice());
+    nb[tr][tc] = nb[fr][fc]; nb[fr][fc] = 0;
+    return { board: nb, turn: s.turn==='cannon'?'soldier':'cannon', winner: null, history: s.history };
+  }
+  function minimax(s, depth, alpha, beta) {
+    if (s.winner || depth === 0) return evaluate(s);
+    const moves = orderMoves(s, Game.legalMoves(s));
+    if (!moves.length) return evaluate(s);
+    if (s.turn === 'cannon') {
+      let best = -INF;
+      for (const mv of moves) {
+        const ns = lightApply(s, mv);
+        const v = minimax(ns, depth - 1, alpha, beta);
+        best = Math.max(best, v);
+        alpha = Math.max(alpha, best);
+        if (beta <= alpha) break;
+      }
+      return best;
+    } else {
+      let best = INF;
+      for (const mv of moves) {
+        const ns = lightApply(s, mv);
+        const v = minimax(ns, depth - 1, alpha, beta);
+        best = Math.min(best, v);
+        beta = Math.min(beta, best);
+        if (beta <= alpha) break;
+      }
+      return best;
+    }
+  }
+
+  function chooseMove(side, s) {
+    const moves = orderMoves(s, Game.legalMoves(s));
+    if (!moves.length) return null;
+    // 搜索深度：中盘 8 层，残局 6 层（更深会爆炸）
+    const soldiers = Game.countSoldiers(s.board);
+    const depth = soldiers <= 6 ? 6 : 8;
+    let bestMv = moves[0], bestVal = (side === 'cannon') ? -INF : INF;
+    let alpha = -INF, beta = INF;
+    for (const mv of moves) {
+      const ns = lightApply(s, mv);
+      const v = minimax(ns, depth - 1, alpha, beta);
+      if (side === 'cannon') {
+        if (v > bestVal) { bestVal = v; bestMv = mv; }
+        alpha = Math.max(alpha, bestVal);
+      } else {
+        if (v < bestVal) { bestVal = v; bestMv = mv; }
+        beta = Math.min(beta, bestVal);
+      }
+    }
+    return bestMv;
+  }
+
+  // 不再需要加载模型
+  function load() { return Promise.resolve(true); }
+  return { load, chooseMove };
+})();
+
+
+/* ============ UI 层 ============ */
+const svg=document.getElementById('board'), piecesG=document.getElementById('pieces'),
+      hintsG=document.getElementById('hints'), statusEl=document.getElementById('status'),
+      modeSel=document.getElementById('mode'), sideSel=document.getElementById('side'),
+      undoBtn=document.getElementById('undo'), restartBtn=document.getElementById('restart');
+const X0=60,Y0=360,GAP=75;
+const px=c=>X0+c*GAP, py=r=>Y0-r*GAP;
+// 兵视角翻转：玩家执兵时棋盘上下颠倒（兵在下、炮在上）
+let viewFlip = false;
+const dispRow = r => viewFlip ? 4-r : r;   // 实际行 → 显示行
+const realRow = r => viewFlip ? 4-r : r;   // 显示行 → 实际行
+
+let state = Game.initial();
+let history = [];          // 悔棋用：栈存之前的 state
+let humanSide = 'cannon';
+let mode = 'ai';
+let selected=null, legalForSelected=[];
+let aiTimer=null;
+let gameLog=[];   // 本局走过的局面（错题本用）
+
+function render(lastMove=null, isCapture=false) {
+  piecesG.innerHTML=''; hintsG.innerHTML='';
+  // 动态渲染行标签（翻转时上下颠倒）
+  const rowLabelsG = document.getElementById('rowLabels');
+  rowLabelsG.innerHTML='';
+  const rowNames = viewFlip ? ['E','D','C','B','A'] : ['A','B','C','D','E'];
+  for (let i=0;i<5;i++){
+    const t=document.createElementNS('http://www.w3.org/2000/svg','text');
+    t.setAttribute('x',35); t.setAttribute('y',py(i)+6); t.setAttribute('text-anchor','middle');
+    t.setAttribute('class','label'); t.textContent=rowNames[i];
+    rowLabelsG.appendChild(t);
+  }
+  for (let r=0;r<5;r++) for (let c=0;c<5;c++) {
+    const v=state.board[r][c]; if(!v) continue;
+    const dr = dispRow(r);   // 显示行（翻转）
+    const g=document.createElementNS('http://www.w3.org/2000/svg','g');
+    const circ=document.createElementNS('http://www.w3.org/2000/svg','circle');
+    circ.setAttribute('cx',px(c));circ.setAttribute('cy',py(dr));circ.setAttribute('r',20);
+    circ.setAttribute('class','piece'+(selected&&selected[0]===r&&selected[1]===c?' sel':''));
+    if (lastMove && r===lastMove[2] && c===lastMove[3]) circ.setAttribute('class', circ.getAttribute('class')+' piece-appear');
+    const t=document.createElementNS('http://www.w3.org/2000/svg','text');
+    t.setAttribute('x',px(c));t.setAttribute('y',py(dr)+7);t.setAttribute('text-anchor','middle');
+    t.setAttribute('class','piece-text'+(v===2?' hei':''));
+    t.textContent=v===1?'炮':'兵';
+    g.appendChild(circ);g.appendChild(t);
+    g.addEventListener('click',()=>onPieceClick(r,c));
+    piecesG.appendChild(g);
+  }
+  for (const mv of legalForSelected) {
+    const [tr,tc]=mv.slice(2);
+    const dr = dispRow(tr);
+    const circ=document.createElementNS('http://www.w3.org/2000/svg','circle');
+    circ.setAttribute('cx',px(tc));circ.setAttribute('cy',py(dr));circ.setAttribute('r',8);
+    circ.setAttribute('class','hint');
+    hintsG.appendChild(circ);
+  }
+  updateStatus();
+}
+function updateStatus() {
+  const sd = Game.countSoldiers(state.board);
+  let msg = `轮到：<b>${state.turn==='cannon'?'炮':'兵'}</b><br>`+
+            `剩余兵：<b>${sd}</b>（少于 4 炮胜）`;
+  if (state.winner) msg=`<b style="color:#ffd24a">${state.winner==='cannon'?'炮方胜！':'兵方胜！'}</b><br>`+msg;
+  else if (mode==='ai' && state.turn!==humanSide) msg+='<br>（AI 思考中…）';
+  statusEl.innerHTML=msg;
+  undoBtn.disabled = history.length===0 || !!state.winner;
+}
+function onPieceClick(r,c) {
+  if (state.winner) return;
+  if (mode==='ai' && state.turn!==humanSide) return;
+  const v=state.board[r][c];
+  const mine = (mode==='pvp') || ((humanSide==='cannon'&&v===1)||(humanSide==='soldier'&&v===2));
+  if (mine) {
+    selected=[r,c];
+    legalForSelected=Game.legalMoves(state).filter(m=>m[0]===r&&m[1]===c);
+    render(); return;
+  }
+  const mv=legalForSelected.find(m=>m[2]===r&&m[3]===c);
+  if (mv) doMove(mv);
+}
+svg.addEventListener('click',e=>{
+  if(!selected||state.winner) return;
+  if(mode==='ai'&&state.turn!==humanSide) return;
+  const pt=svg.createSVGPoint();pt.x=e.clientX;pt.y=e.clientY;
+  const loc=pt.matrixTransform(svg.getScreenCTM().inverse());
+  const c=Math.round((loc.x-X0)/GAP), dr=Math.round((Y0-loc.y)/GAP);
+  if(dr<0||dr>4||c<0||c>4) return;
+  const r=realRow(dr);   // 显示行 → 真实行
+  const mv=legalForSelected.find(m=>m[2]===r&&m[3]===c);
+  if(mv) doMove(mv);
+});
+/* ============ 音效（Web Audio 生成，无外部文件） ============ */
+const Sound = (() => {
+  let ctx = null;
+  function ac() { if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)(); return ctx; }
+  function tone(freq, dur, type='sine', vol=0.15) {
+    try {
+      const a = ac();
+      const o = a.createOscillator(), g = a.createGain();
+      o.type = type; o.frequency.value = freq;
+      g.gain.setValueAtTime(vol, a.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+      o.connect(g); g.connect(a.destination);
+      o.start(); o.stop(a.currentTime + dur);
+    } catch(e) {}
+  }
+  // 竹片碰撞：高频噪音 burst + 高通滤波，短促清脆
+  function bambooClack() {
+    try {
+      const a = ac();
+      const dur = 0.08;
+      // 生成白噪音 buffer
+      const buf = a.createBuffer(1, a.sampleRate * dur, a.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      const src = a.createBufferSource(); src.buffer = buf;
+      // 高通滤波：只留高频，模拟竹片清脆感
+      const hp = a.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 1500;
+      // 峰值 EQ：突出 3kHz 附近的竹片"啪"
+      const peaking = a.createBiquadFilter(); peaking.type = 'peaking'; peaking.frequency.value = 3000; peaking.Q.value = 2; peaking.gain.value = 6;
+      const g = a.createGain();
+      g.gain.setValueAtTime(0.4, a.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+      src.connect(hp); hp.connect(peaking); peaking.connect(g); g.connect(a.destination);
+      src.start();
+      // 加一个高频三角波叠加，增加竹片的"木质共振"
+      const o = a.createOscillator(); o.type = 'triangle'; o.frequency.value = 2600;
+      const g2 = a.createGain();
+      g2.gain.setValueAtTime(0.15, a.currentTime);
+      g2.gain.exponentialRampToValueAtTime(0.001, a.currentTime + 0.05);
+      o.connect(g2); g2.connect(a.destination);
+      o.start(); o.stop(a.currentTime + 0.05);
+    } catch(e) {}
+  }
+  return {
+    move()  { tone(500, .08, 'sine', .12); },
+    capture(){ bambooClack(); },   // 竹片碰撞声
+    win()   { tone(660, .15, 'sine', .15); setTimeout(()=>tone(880,.2,'sine',.15),150); }
+  };
+})();
+
+function pushHistory(){ history.push(JSON.stringify({board:state.board,turn:state.turn,winner:state.winner,history:state.history})); }
+function doMove(mv) {
+  pushHistory();
+  // 记录本局所有走过的局面（错题本用）
+  gameLog.push({ board: state.board.map(r=>r.slice()), turn: state.turn });
+  // 检测是否吃子（跳吃：距离为2）
+  const isCapture = (Math.abs(mv[2]-mv[0])===2 || Math.abs(mv[3]-mv[1])===2);
+  state = Game.apply(state, mv);
+  selected=null; legalForSelected=[];
+  render(mv, isCapture);
+  if (isCapture) Sound.capture(); else Sound.move();
+  if (state.winner) {
+    Sound.win();
+    // 记入错题本：只在人机模式下，AI 输了才记
+    if (mode === 'ai') {
+      const aiSide = (humanSide === 'cannon') ? 'soldier' : 'cannon';  // AI 执的方
+      // AI 输了 = winner 是 humanSide 方
+      if (state.winner === humanSide) {
+        Book.record(aiSide, gameLog);
+      }
+    }
+  }
+  scheduleAI();
+}
+function scheduleAI() {
+  if (state.winner || mode!=='ai' || state.turn===humanSide) return;
+  clearTimeout(aiTimer);
+  aiTimer=setTimeout(()=>{
+    try {
+      const mv = NN.chooseMove(state.turn, state);
+      if (mv) { doMove(mv); return; }
+      statusEl.innerHTML = '<b style="color:#f66">AI 无法选着法（模型未加载或无合法着法）</b>';
+    } catch(err) {
+      statusEl.innerHTML = '<b style="color:#f66">AI 出错: '+err.message+'</b>';
+    }
+  }, 300);
+}
+undoBtn.addEventListener('click',()=>{
+  if(!history.length) return;
+  clearTimeout(aiTimer);
+  // 人机时回退两步（AI一步+人一步），人人时回退一步
+  const steps = (mode==='ai') ? Math.min(2, history.length) : 1;
+  for (let i=0;i<steps;i++){
+    const h=JSON.parse(history.pop());
+    state={ board:h.board, turn:h.turn, winner:h.winner, history:h.history };
+  }
+  selected=null; legalForSelected=[];
+  render(); scheduleAI();
+});
+restartBtn.addEventListener('click',()=>{
+  clearTimeout(aiTimer);
+  humanSide=sideSel.value; mode=modeSel.value;
+  viewFlip = (mode==='ai' && humanSide==='soldier');  // 玩家执兵时翻转视角
+  state=Game.initial(); history=[]; selected=null; legalForSelected=[];
+  gameLog=[];   // 清空本局错题日志
+  render(); scheduleAI();
+});
+modeSel.addEventListener('change',()=>restartBtn.click());
+sideSel.addEventListener('change',()=>{ if(mode==='ai') restartBtn.click(); });
+
+(async () => {
+  const ok = await NN.load();
+  statusEl.textContent = ok ? 'AI 模型已加载' : 'AI 模型加载失败（仅人人可用）';
+  render(); scheduleAI();
+})();
+</script>
+</body>
+</html>
